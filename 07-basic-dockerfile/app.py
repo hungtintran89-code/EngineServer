@@ -16,7 +16,7 @@ APP_VERSION = os.environ.get("APP_VERSION", "1.0.0")
 def index():
     return jsonify(
         {
-            "message": "Hello from Dockerized Python App on Debian!",
+            "message": "Hello from CI Quality Gate v1!",
             "version": APP_VERSION,
             "hostname": socket.gethostname(),
         }
@@ -25,7 +25,7 @@ def index():
 
 @app.get("/health")
 def health():
-    return jsonify({"status": "healthy"}), 200
+    return jsonify({"status": "healthy"}), 500
 
 
 @app.get("/info")
