@@ -1,0 +1,145 @@
+# ==============================================================================
+# Bài 09 - Kịch bản 2: CI/CD hoàn chỉnh cho Debian VM Local (Self-Hosted Runner)
+# Ưu điểm thực tế:
+#   - Chạy 100% miễn phí trên máy ảo Debian NAT (KHÔNG cần mở port SSH ra Internet!)
+#   - Cũng là mô hình chuẩn trong công ty ngân hàng/mạng nội bộ (private subnet).
+#   - Đóng gói image gắn tag bất biến theo Git SHA (sha-xxxx) -> có thể AUTO-ROLLBACK.
+#
+# Khi dùng thật, copy vào: <repo-root>/.github/workflows/cd-self-hosted-vm.yml
+# ==============================================================================
+name: CI/CD - Build GHCR & Deploy to Debian Self-Hosted VM
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "07-basic-dockerfile/**"
+      - ".github/workflows/cd-self-hosted-vm.yml"
+  workflow_dispatch:
+
+# Không cho 2 bản deploy chạy đè lên nhau cùng lúc trên cùng 1 server
+concurrency:
+  group: deploy-debian-vm
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}/debian-flask-app
+
+jobs:
+  # --- GIAI ĐOẠN 1 (CI): Chạy trên Cloud Runner của GitHub ---
+  ci-test-build-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_uri: ${{ steps.publish_info.outputs.image_uri }}
+      short_sha: ${{ steps.publish_info.outputs.short_sha }}
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Run quick API smoke test before building image
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install -r 07-basic-dockerfile/requirements.txt
+          python -c "
+          import sys; sys.path.insert(0, '07-basic-dockerfile')
+          from app import app
+          assert app.test_client().get('/health').status_code == 200
+          print('CI Smoke Test OK')
+          "
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract lowercase image tags (GHCR bắt buộc tên image viết thường)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=latest
+
+      - name: Build and push Docker image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: ./07-basic-dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Export immutable SHA image URI for Deploy job
+        id: publish_info
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          LOWER_REPO="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "image_uri=ghcr.io/${LOWER_REPO}/debian-flask-app:sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+  # --- GIAI ĐOẠN 2 (CD): Chạy TRỰC TIẾP trên máy ảo Debian 13 của bạn ---
+  cd-deploy-on-debian:
+    needs: ci-test-build-push
+    runs-on: self-hosted
+
+    steps:
+      - name: Login to GHCR on Debian VM
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
+
+      - name: Deploy new SHA image with Healthcheck & Auto-Rollback
+        env:
+          NEW_IMAGE: ${{ needs.ci-test-build-push.outputs.image_uri }}
+          NEW_VERSION: sha-${{ needs.ci-test-build-push.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          cd /opt/flask-prod
+
+          # 1. Lưu lại bản image đang chạy hiện tại để dự phòng Rollback
+          PREV_IMAGE=""
+          if [[ -f .env ]]; then
+            PREV_IMAGE=$(grep -E '^APP_IMAGE=' .env | cut -d'=' -f2- || true)
+          fi
+
+          echo "=== Đang deploy bản mới: ${NEW_IMAGE} ==="
+          printf 'APP_IMAGE=%s\nAPP_VERSION=%s\n' "${NEW_IMAGE}" "${NEW_VERSION}" > .env
+
+          docker compose pull
+          docker compose up -d --remove-orphans
+
+          # 2. Kiểm tra Healthcheck tối đa 15 giây (cổng 5001 tránh đụng Bài 08 ở cổng 5000)
+          READY=0
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:5001/health >/dev/null; then
+              READY=1
+              break
+            fi
+            echo "Đợi app khởi động (${i}/15)..."
+            sleep 1
+          done
+
+          # 3. Tự động Rollback nếu bản mới lỗi!
+          if [[ "${READY}" -ne 1 ]]; then
+            echo "[ERROR] Bản mới không pass healthcheck!" >&2
+            if [[ -n "${PREV_IMAGE}" ]]; then
+              echo "[ROLLBACK] Đang quay lại bản cũ: ${PREV_IMAGE}"
+              printf 'APP_IMAGE=%s\nAPP_VERSION=%s\n' "${PREV_IMAGE}" "rollback" > .env
+              docker compose up -d
+            fi
+            exit 1
+          fi
+
+          echo "[OK] Deploy thành công! Phản hồi hiện tại:"
+          curl -fsS http://127.0.0.1:5001/ ; echo ""
+          docker image prune -f

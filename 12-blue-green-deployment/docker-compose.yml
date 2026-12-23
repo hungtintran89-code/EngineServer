@@ -1,0 +1,48 @@
+# Bài 12: Blue-Green Deployment (Nginx + Docker Compose)
+# Khởi chạy lần đầu (chạy bản Blue + Nginx):
+#   docker compose up -d --build app-blue nginx-proxy
+# Deploy bản mới sang Green (zero-downtime):
+#   ./deploy-blue-green.sh v2.0.0
+# Rollback tức thì nếu bản mới có vấn đề:
+#   ./rollback.sh
+
+services:
+  nginx-proxy:
+    image: nginx:1.27-alpine
+    container_name: bg-nginx
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/upstream.conf:/etc/nginx/conf.d/upstream.conf:ro
+    depends_on:
+      - app-blue
+    networks:
+      - bg-net
+
+  app-blue:
+    build: ./app
+    container_name: bg-app-blue
+    restart: unless-stopped
+    environment:
+      APP_COLOR: blue
+      APP_VERSION: ${BLUE_VERSION:-v1.0.0}
+    networks:
+      - bg-net
+
+  app-green:
+    build: ./app
+    container_name: bg-app-green
+    restart: unless-stopped
+    environment:
+      APP_COLOR: green
+      APP_VERSION: ${GREEN_VERSION:-v2.0.0}
+    profiles:
+      - green
+    networks:
+      - bg-net
+
+networks:
+  bg-net:
+    driver: bridge

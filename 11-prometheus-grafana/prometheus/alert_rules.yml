@@ -1,0 +1,29 @@
+groups:
+  - name: debian_server_alerts
+    rules:
+      - alert: TargetDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Service {{ $labels.job }} bị mất kết nối"
+          description: "Target {{ $labels.instance }} (job={{ $labels.job }}) không phản hồi quá 1 phút."
+
+      - alert: HighHttp5xxErrorRate
+        expr: sum(rate(app_http_requests_total{http_status=~"5.."}[2m])) > 0.1
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Phát hiện lỗi HTTP 5xx trên python_app"
+          description: "Tần suất lỗi 5xx đang vượt ngưỡng (>0.1 req/s trong 2 phút qua)."
+
+      - alert: HighMemoryUsage
+        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100 > 85
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RAM trên Debian server vượt 85%"
+          description: "Mức sử dụng RAM hiện tại là {{ printf \"%.1f\" $value }}%."

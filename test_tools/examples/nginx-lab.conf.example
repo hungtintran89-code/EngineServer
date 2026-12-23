@@ -1,0 +1,58 @@
+# Standalone Linux lab. Start the Python lab on 127.0.0.1:8080 first.
+# nginx -t -c "$PWD/test_tools/examples/nginx-lab.conf.example"
+# nginx -c "$PWD/test_tools/examples/nginx-lab.conf.example" -g 'daemon off;'
+worker_processes 1;
+pid /tmp/engineserver-loadlab.pid;
+error_log /tmp/engineserver-loadlab.error.log notice;
+
+events {
+    worker_connections 256;
+}
+
+http {
+    limit_req_zone $binary_remote_addr zone=lab_rate:1m rate=5r/s;
+    limit_conn_zone $binary_remote_addr zone=lab_connections:1m;
+
+    map $status $lab_retry_after {
+        default $upstream_http_retry_after;
+        429 "2";
+    }
+
+    log_format lab '$remote_addr - $remote_user [$time_local] "$request" '
+                   '$status $body_bytes_sent "$http_referer" "$http_user_agent" '
+                   'rt=$request_time urt=$upstream_response_time limiter=$limit_req_status';
+    access_log /tmp/engineserver-loadlab.access.log lab;
+
+    server {
+        listen 127.0.0.1:8088;
+        server_name localhost;
+        client_header_timeout 5s;
+        client_body_timeout 5s;
+        send_timeout 5s;
+        keepalive_timeout 10s;
+        client_max_body_size 64k;
+
+        location = /edge-health {
+            default_type text/plain;
+            return 200 "edge alive\n";
+        }
+
+        location / {
+            limit_req zone=lab_rate burst=5 nodelay;
+            limit_req_status 429;
+            limit_conn lab_connections 10;
+            limit_conn_status 429;
+            add_header Retry-After $lab_retry_after always;
+            proxy_hide_header Retry-After;
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_connect_timeout 2s;
+            proxy_send_timeout 5s;
+            proxy_read_timeout 5s;
+            proxy_pass http://127.0.0.1:8080;
+        }
+    }
+}

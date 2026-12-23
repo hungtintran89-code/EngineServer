@@ -1,0 +1,33 @@
+# Bài 06: Systemd Service Unit cho Debian
+# Copy vào: /etc/systemd/system/dummy-worker.service
+# Lệnh kích hoạt:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now dummy-worker
+#   sudo systemctl status dummy-worker
+#   journalctl -u dummy-worker -f
+
+[Unit]
+Description=Dummy Python Worker Service (DevOps Lab)
+After=network.target
+
+[Service]
+Type=simple
+# Đổi thành user thường bạn tạo ở Bài 02 (ví dụ: devops)
+User=devops
+Group=devops
+WorkingDirectory=/opt/dummy-worker
+ExecStart=/usr/bin/python3 -u /opt/dummy-worker/dummy_worker.py
+Environment=PORT=8080
+Environment=HEARTBEAT_SECONDS=10
+
+# Tự khởi động lại nếu process crash (test bằng: curl http://127.0.0.1:8080/crash)
+Restart=always
+RestartSec=3
+
+# Đẩy stdout/stderr thẳng vào systemd-journald
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dummy-worker
+
+[Install]
+WantedBy=multi-user.target

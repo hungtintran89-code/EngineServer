@@ -1,0 +1,140 @@
+# ==============================================================================
+# Bài 09 - Kịch bản 3: CI/CD Fullstack Monorepo cho dự án thật (OrderingSystem)
+# Minh họa cách 1 repo chứa cả Frontend (React/Vite) + Backend (Spring Boot):
+#   - Chỉ sửa frontend/** -> chỉ build & deploy React static lên /var/www/orderingsystem
+#   - Chỉ sửa backend/**  -> chỉ chạy Maven test, build Docker image & deploy Backend
+#   - Có Environment "production" để bật cổng duyệt tay (Manual Approval Gate)
+# ==============================================================================
+name: Fullstack CI/CD - OrderingSystem (Reference Template)
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: orderingsystem-prod-deploy
+  cancel-in-progress: false
+
+jobs:
+  # Bước 0: Phát hiện chính xác thư mục nào vừa thay đổi (tránh build thừa!)
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      frontend: ${{ steps.filter.outputs.frontend }}
+      backend: ${{ steps.filter.outputs.backend }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            frontend:
+              - 'frontend/**'
+            backend:
+              - 'backend/**'
+
+  # --- NHÁNH A: CI + CD cho Frontend (React 18 + Vite -> Nginx Static) ---
+  frontend-ci-build:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.frontend == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: "frontend/package-lock.json"
+
+      - name: Install, Typecheck & Production Build (Same-Origin /api/v1)
+        working-directory: frontend
+        env:
+          VITE_API_BASE_URL: "/api/v1"
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+
+      - name: Upload built dist artifact cho bước Deploy
+        uses: actions/upload-artifact@v4
+        with:
+          name: orderingsystem-frontend-dist
+          path: frontend/dist
+          retention-days: 3
+
+  frontend-cd-deploy:
+    needs: frontend-ci-build
+    runs-on: self-hosted
+    environment: production       # Có thể bật "Required reviewers" trên GitHub để duyệt tay trước khi lên Prod
+    steps:
+      - name: Download dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: orderingsystem-frontend-dist
+          path: /tmp/orderingsystem-dist
+
+      - name: Atomic sync sang /var/www/orderingsystem & reload Nginx
+        run: |
+          set -euo pipefail
+          sudo rsync -av --delete /tmp/orderingsystem-dist/ /var/www/orderingsystem/
+          sudo chown -R www-data:www-data /var/www/orderingsystem
+          sudo nginx -t && sudo systemctl reload nginx
+          rm -rf /tmp/orderingsystem-dist
+
+  # --- NHÁNH B: CI + CD cho Backend (Java 17 Spring Boot -> Docker GHCR) ---
+  backend-ci-build:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.backend == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+          cache: "maven"
+
+      - name: Run Maven Unit Tests
+        working-directory: backend
+        run: ./mvnw test -B
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & Push Backend Docker Image (SHA tag)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/orderingsystem-backend:sha-${{ github.sha }}
+            ghcr.io/${{ github.repository_owner }}/orderingsystem-backend:latest
+
+  backend-cd-deploy:
+    needs: backend-ci-build
+    runs-on: self-hosted
+    environment: production
+    steps:
+      - name: Pull new Spring Boot image & verify /api/v1/health
+        run: |
+          set -euo pipefail
+          cd /opt/orderingsystem/backend
+          docker compose pull
+          docker compose up -d --remove-orphans
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/api/v1/health >/dev/null; then
+              echo "[OK] OrderingSystem Backend Healthy!"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "[ERROR] Backend failed healthcheck!" >&2
+          exit 1

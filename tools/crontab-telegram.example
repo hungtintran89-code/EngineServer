@@ -1,0 +1,12 @@
+# Mẫu cấu hình Crontab chạy giám sát & gửi Telegram định kỳ trên Debian
+# Khuyên chạy bằng root crontab (sudo crontab -e) để ss -tlnp và journalctl đọc đủ thông tin.
+# Nhớ sửa /home/devops thành đường dẫn thật nếu bạn dùng user khác.
+
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# 1. Mỗi 5 phút kiểm tra 1 lần — chỉ gửi Telegram khi có WARN/CRIT hoặc khi RECOVERED
+*/5 * * * * /usr/bin/python3 /home/devops/EngineServer/tools/telegram-notify.py --mode alert >> /var/log/server-health-bot.log 2>&1
+
+# 2. Gửi báo cáo tổng quan định kỳ lúc 08:00 sáng và 20:00 tối mỗi ngày (kể cả khi OK)
+0 8,20 * * * /usr/bin/python3 /home/devops/EngineServer/tools/telegram-notify.py --mode report >> /var/log/server-health-bot.log 2>&1

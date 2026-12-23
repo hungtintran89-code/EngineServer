@@ -1,0 +1,17 @@
+# Đặt file này tại /opt/flask-prod/docker-compose.yml trên Debian server
+# Biến APP_IMAGE và APP_VERSION sẽ được pipeline CI/CD tự động ghi vào /opt/flask-prod/.env
+# Dùng cổng 5001 (127.0.0.1:5001) để KHÔNG đụng với Bài 08 đang chạy ở cổng 5000!
+services:
+  app:
+    image: ${APP_IMAGE:-debian-flask-app:1.0.0}
+    container_name: flask-prod
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5001:5000"
+    environment:
+      APP_VERSION: "${APP_VERSION:-prod-cicd}"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
