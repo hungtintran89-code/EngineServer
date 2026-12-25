@@ -25,9 +25,8 @@ def index():
 
 @app.get("/health")
 def health():
-    if APP_VERSION.startswith("sha-"):
-        return jsonify({"status": "broken-in-prod"}), 500
     return jsonify({"status": "healthy"}), 200
+
 
 @app.get("/info")
 def info():
