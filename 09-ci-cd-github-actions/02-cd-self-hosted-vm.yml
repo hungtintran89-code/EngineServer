@@ -90,6 +90,8 @@ jobs:
   cd-deploy-on-debian:
     needs: ci-test-build-push
     runs-on: self-hosted
+    permissions:
+      packages: read
 
     steps:
       - name: Login to GHCR on Debian VM
