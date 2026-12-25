@@ -8,10 +8,7 @@ name: CI - Pull Request Quality Gate
 on:
   pull_request:
     branches: ["main"]
-    paths:
-      - "07-basic-dockerfile/**"
-      - ".github/workflows/ci-pr-quality.yml"
-
+  
 # Nếu bạn push thêm commit mới vào cùng 1 PR, tự hủy lần chạy cũ để tiết kiệm phút chạy Runner
 concurrency:
   group: ci-pr-${{ github.ref }}
