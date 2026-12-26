@@ -1,14 +1,19 @@
 # ==============================================================================
-# Bài 09: GitHub Actions CI/CD -> Build & Push GHCR -> Deploy qua SSH
-# Đặt file này tại: <repo-root>/.github/workflows/deploy.yml
+# Bài 09 - Kịch bản 3: CD Push-based Zero-Trust SSH (GitHub Actions + Tailscale)
+# Công dụng:
+#   - KHÔNG cài Runner chạy ngầm 24/7 trên Debian (tiết kiệm RAM)
+#   - KHÔNG mở cổng 22 ra Internet (xuyên NAT an toàn qua mạng riêng Tailscale)
+#   - Tự động chạy ngay sau khi Merge PR vào nhánh main + có Auto-Rollback!
 #
-# GitHub Repository Secrets cần khai báo (Settings -> Secrets and variables -> Actions):
-#   - SERVER_HOST     : IP public của VPS (hoặc Tailscale IP nếu chạy VM local)
-#   - SERVER_USER     : User thường có quyền docker (ví dụ: devops)
-#   - SERVER_SSH_KEY  : Private key SSH tương ứng với public key trong ~/.ssh/authorized_keys
-#   - SERVER_PORT     : Cổng SSH (mặc định 22)
+# GitHub Repository Secrets bắt buộc:
+#   - TS_OAUTH_CLIENT_ID : Client ID của OAuth Client trên Tailscale
+#   - TS_OAUTH_SECRET    : Client Secret của OAuth Client trên Tailscale
+#   - SERVER_HOST        : Tailscale IP của Debian VM (ví dụ: 100.75.16.120)
+#   - SERVER_USER        : User deploy (devops)
+#   - SERVER_SSH_KEY     : Private key SSH riêng cho CI (id_ed25519_ci)
+#   - SERVER_PORT        : Cổng SSH (22)
 # ==============================================================================
-name: Build and Deploy to Debian Server
+name: CD - Zero-Trust Tailscale SSH Deploy
 
 on:
   push:
@@ -18,16 +23,24 @@ on:
       - ".github/workflows/deploy.yml"
   workflow_dispatch:
 
+concurrency:
+  group: deploy-vps-ssh
+  cancel-in-progress: false
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}/debian-flask-app
 
 jobs:
+  # --- JOB 1 (CI): Build & Push Image gắn tag SHA bất biến lên GHCR ---
   build-and-push:
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    outputs:
+      image_uri: ${{ steps.publish_info.outputs.image_uri }}
+      short_sha: ${{ steps.publish_info.outputs.short_sha }}
 
     steps:
       - name: Checkout source code
@@ -40,7 +53,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata (tags & labels)
+      - name: Extract lowercase Docker metadata (SHA + latest)
         id: meta
         uses: docker/metadata-action@v5
         with:
@@ -49,7 +62,7 @@ jobs:
             type=sha,prefix=sha-
             type=raw,value=latest
 
-      - name: Build and push Docker image
+      - name: Build and push Docker image to GHCR
         uses: docker/build-push-action@v6
         with:
           context: ./07-basic-dockerfile
@@ -57,23 +70,82 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
+      - name: Export immutable SHA image URI
+        id: publish_info
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          LOWER_REPO="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "image_uri=ghcr.io/${LOWER_REPO}/debian-flask-app:sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+  # --- JOB 2 (CD): GitHub Cloud tự nối Tailscale tạm thời -> SSH deploy -> Auto-Rollback ---
   deploy:
     needs: build-and-push
     runs-on: ubuntu-latest
+    permissions:
+      packages: read
 
     steps:
-      - name: Deploy new image to Debian via SSH
+      - name: Connect GitHub Runner to Tailscale private network
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          # LƯU Ý: Phải khớp đúng tên tag bạn đã gán cho OAuth Client trên Tailscale Admin!
+          tags: tag:ci
+
+      - name: Deploy new SHA image to Debian via Tailscale SSH (with Auto-Rollback)
         uses: appleboy/ssh-action@v1.2.0
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+          NEW_IMAGE: ${{ needs.build-and-push.outputs.image_uri }}
+          NEW_VERSION: sha-${{ needs.build-and-push.outputs.short_sha }}
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
           port: ${{ secrets.SERVER_PORT || 22 }}
+          envs: GHCR_TOKEN,GHCR_USER,NEW_IMAGE,NEW_VERSION
           script: |
             set -euo pipefail
-            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+            echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
             cd /opt/flask-prod
+
+            # 1. Lưu lại bản image đang chạy để dự phòng Auto-Rollback
+            PREV_IMAGE=""
+            if [[ -f .env ]]; then
+              PREV_IMAGE=$(grep -E '^APP_IMAGE=' .env | cut -d'=' -f2- || true)
+            fi
+
+            echo "=== Đang deploy bản mới qua Tailscale SSH: ${NEW_IMAGE} ==="
+            printf 'APP_IMAGE=%s\nAPP_VERSION=%s\n' "${NEW_IMAGE}" "${NEW_VERSION}" > .env
+
             docker compose pull
             docker compose up -d --remove-orphans
+
+            # 2. Chờ Healthcheck pass tối đa 15 giây
+            READY=0
+            for i in $(seq 1 15); do
+              if curl -fsS http://127.0.0.1:5001/health >/dev/null; then
+                READY=1
+                break
+              fi
+              echo "Đợi app khởi động (${i}/15)..."
+              sleep 1
+            done
+
+            # 3. Tự động Rollback nếu bản mới lỗi
+            if [[ "${READY}" -ne 1 ]]; then
+              echo "[ERROR] Healthcheck failed after SSH deploy!" >&2
+              if [[ -n "${PREV_IMAGE}" ]]; then
+                echo "[ROLLBACK] Quay lại bản cũ: ${PREV_IMAGE}"
+                printf 'APP_IMAGE=%s\nAPP_VERSION=%s\n' "${PREV_IMAGE}" "rollback" > .env
+                docker compose up -d
+              fi
+              exit 1
+            fi
+
+            echo "[OK] Tailscale SSH Deploy thành công! Phản hồi:"
+            curl -fsS http://127.0.0.1:5001/ ; echo ""
             docker image prune -f
-            curl -fsS http://127.0.0.1:5000/health
