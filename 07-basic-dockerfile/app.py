@@ -16,11 +16,17 @@ APP_VERSION = os.environ.get("APP_VERSION", "1.0.0")
 def index():
     return jsonify(
         {
-            "message": "Hello from CI Quality Gate v1!",
+            "message": "Hello from Zero-Trust Tailscale SSH CI/CD v2!",
+            "deployed_via": "GitHub Actions + Tailscale SSH",
             "version": APP_VERSION,
             "hostname": socket.gethostname(),
         }
     )
+
+
+@app.get("/ping")
+def ping():
+    return jsonify({"pong": True, "version": APP_VERSION}), 200
 
 
 @app.get("/health")
