@@ -81,13 +81,14 @@ jobs:
   # --- JOB 2 (CD): GitHub Cloud tự nối Tailscale tạm thời -> SSH deploy -> Auto-Rollback ---
   deploy:
     needs: build-and-push
-    runs-on: ubuntu-latest
+    # Ghim ubuntu-24.04 (dùng GNU sudo chuẩn hỗ trợ -E, tránh lỗi sudo-rs trên ubuntu-latest mới)
+    runs-on: ubuntu-24.04
     permissions:
       packages: read
 
     steps:
       - name: Connect GitHub Runner to Tailscale private network
-        uses: tailscale/github-action@v3
+        uses: tailscale/github-action@v4
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
